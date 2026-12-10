@@ -141,12 +141,14 @@ function truncatedResultText(text: string, isError: boolean, headChars: number):
 }
 
 /**
- * Nothing left to say: no tools, and no text or the placeholder Claude Code writes for empty text. A reply that was only thinking
- * arrives like this too. Each one kept here comes back as a placeholder row at every later compaction.
+ * An assistant reply with nothing in it: no tools, and no text or the placeholder Claude Code writes for empty text. A reply that
+ * was only thinking arrives like this. Each one kept comes back as a placeholder row at every later compaction. A user message is
+ * never judged here: one with no text can hold an image.
  */
-function isEmpty(message: Message): boolean {
+function isEmptyReply(message: Message): boolean {
   const text = message.text.trim();
-  return (text === '' || text === '(no content)') && message.toolUses.length === 0 && !message.toolResults?.length;
+  return message.role === 'assistant' && (text === '' || text === '(no content)')
+    && message.toolUses.length === 0 && !message.toolResults?.length;
 }
 
 /**
@@ -223,11 +225,14 @@ export function applyDecisions(
       kept.push(message);
       continue;
     }
+    if (message.text.trim().length === 0 && toolUses.length === 0 && toolResults.length === 0) {
+      continue;
+    }
     const rebuilt: Message = { role: message.role, text: message.text, toolUses };
     if (toolResults.length > 0) rebuilt.toolResults = toolResults;
     kept.push(rebuilt);
   }
-  return kept.filter((message) => !isEmpty(message));
+  return kept.filter((message) => !isEmptyReply(message));
 }
 
 /** Characters of text, tool input and tool output a message holds. */
