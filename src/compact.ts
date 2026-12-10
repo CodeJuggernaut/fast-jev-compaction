@@ -141,6 +141,17 @@ function truncatedResultText(text: string, isError: boolean, headChars: number):
 }
 
 /**
+ * An assistant reply with nothing in it: no tools, and no text or the placeholder Claude Code writes for empty text. A reply that
+ * was only thinking arrives like this. Each one kept comes back as a placeholder row at every later compaction. A user message is
+ * never judged here: one with no text can hold an image.
+ */
+function isEmptyReply(message: Message): boolean {
+  const text = message.text.trim();
+  return message.role === 'assistant' && (text === '' || text === '(no content)')
+    && message.toolUses.length === 0 && !message.toolResults?.length;
+}
+
+/**
  * Rebuilds the conversation from the decisions. A dropped call disappears
  * together with its result; a dropped result keeps a bounded head and note.
  * Messages that lose all their content are removed; untouched messages are
@@ -221,7 +232,7 @@ export function applyDecisions(
     if (toolResults.length > 0) rebuilt.toolResults = toolResults;
     kept.push(rebuilt);
   }
-  return kept;
+  return kept.filter((message) => !isEmptyReply(message));
 }
 
 /** Characters of text, tool input and tool output a message holds. */
