@@ -2,6 +2,7 @@ import type {
   On,
   PluginOptions,
   Register,
+  SessionCompactResult,
   SessionMessage,
   ToolResultSummary,
   ToolUseSummary,
@@ -10,6 +11,7 @@ import type {
 
 import { compact, reductionRatio, resolveOptions } from '../src/compact.js';
 import { buildJevRequest, DEFAULT_MODEL, parseJevResponse } from '../src/request.js';
+import { estimateTokens } from '../src/state.js';
 import type {
   CompactOptions,
   CompactResult,
@@ -291,12 +293,54 @@ function notify(
   $.ui.toast(text, { timeoutMs: 15_000 });
 }
 
-/**
- * Every message back word for word, tool data included. The answer when pruning fails or runs out of time: the
- * built-in summary never replaces the conversation (owner, 2026-11-24: "I don't want summaries").
- */
-function keepEverything(messages: readonly SessionMessage[]): { messages: SessionMessage[] } {
-  return { messages: toSessionMessages(messages, messages) };
+const REFEED_PERCENT = 35;
+const REFEED_MESSAGE_FRAMING_TOKENS = 8;
+
+function boundedRefeed(
+  $: { ui: { log: (text: string) => void } },
+  input: readonly SessionMessage[],
+  window: number,
+  textOnly = false,
+): SessionCompactResult {
+  if (!Number.isSafeInteger(window) || window <= 0) {
+    return { skip: 'Refeed skipped because Claude did not report a context window.' };
+  }
+
+  // Return plain blocks so the engine cannot restore hidden content through an opaque handle.
+  // Include the serialized envelope and an allowance for native message framing.
+  const messages = input.map((message): SessionMessage => ({
+    role: message.role,
+    text: message.text,
+    toolUses: textOnly ? [] : message.toolUses.map(toolUseSummary),
+    ...(!textOnly && message.toolResults?.length ? { toolResults: message.toolResults.map(toolResultSummary) } : {}),
+  }));
+  const limit = Math.floor(window * REFEED_PERCENT / 100);
+  const envelopeTokens = estimateTokens('{"messages":[]}');
+  const costs = messages.map((message) => estimateTokens(JSON.stringify(message)) + REFEED_MESSAGE_FRAMING_TOKENS + 1);
+  const before = costs.reduce((total, cost) => total + cost, envelopeTokens);
+  let used = before;
+  let first = 0;
+  if (used > limit) {
+    // Only cut at the start of a user turn, never between a tool call and its result.
+    for (let index = 0, remaining = before; index < messages.length; index++) {
+      const message = input[index]!;
+      if (remaining <= limit && message.role === 'user' && !message.toolResults?.length) {
+        first = index;
+        used = remaining;
+        break;
+      }
+      remaining -= costs[index]!;
+    }
+    if (used > limit) {
+      if (!textOnly) {
+        $.ui.log(`refeed: no full turn fits; trying verbatim text only (${before} estimated tokens)`);
+        return boundedRefeed($, input, window, true);
+      }
+      return { skip: `Refeed skipped because the newest turn exceeds the ${limit} estimated token budget.` };
+    }
+  }
+  $.ui.log(`refeed: ${messages.length - first}/${messages.length} messages; estimated tokens ${before} -> ${used}, limit ${limit}, context window ${window} tokens`);
+  return { messages: messages.slice(first).filter((message) => message.text || message.toolUses.length || message.toolResults?.length) };
 }
 
 export const register: Register = (on: On, options: PluginOptions) => {
@@ -305,6 +349,8 @@ export const register: Register = (on: On, options: PluginOptions) => {
 
   // Never calls next(event): below it, core's built-in summary would replace the conversation.
   on('session.compact', async ($, event) => {
+    const { context } = await $.session.usage({ breakdown: 'summary' });
+    const window = Math.min(context.window, context.breakdown?.rawMaxTokens ?? context.window);
     try {
       const config = { ...configured, apiKey: await getApiKey($, configured) };
       const { result, messages, jevError } = await compactSession(event.messages, config, async (url, init) => {
@@ -312,27 +358,23 @@ export const register: Register = (on: On, options: PluginOptions) => {
         return { status: response.status, ok: response.ok, text: response.text };
       }, await sharedCli($));
       for (const line of decisionLogLines(result)) $.ui.log(line);
+      const refeed = boundedRefeed($, messages, window);
       const withoutJev = jevError ? `; without Jev: ${jevError}` : '';
-      notify(
-        $,
-        `kept ${messages.length}/${event.messages.length} messages, no summary (${summarize(result)}${withoutJev})`,
-      );
-      return { messages };
+      if (refeed.messages) {
+        notify(
+          $,
+          `kept ${refeed.messages.length}/${event.messages.length} messages, no summary (Jev pruning: ${summarize(result)}${withoutJev})`,
+        );
+      }
+      return refeed;
     } catch (error) {
       notify(
         $,
-        `kept all ${event.messages.length} messages, no summary (pruning failed: ${error instanceof Error ? error.message : String(error)})`,
+        `using bounded original messages, no summary (pruning failed: ${error instanceof Error ? error.message : String(error)})`,
       );
-      return keepEverything(event.messages);
+      return boundedRefeed($, event.messages, window);
     }
-  }).catch(($, event, next) => {
-    // Runs when the hook above overran its time budget or failed in a way it could not catch itself.
-    notify(
-      $,
-      `kept all ${event.messages.length} messages, no summary (hook ${next.error.kind}${next.error.message ? `: ${next.error.message}` : ''})`,
-    );
-    return keepEverything(event.messages);
-  });
+  }).catch((_ctx, _event, next) => ({ skip: `Refeed skipped because the hook ${next.error.kind}.` }));
 
   on('turn.complete', async ($, event: TurnCompleteInput, next) => {
     if (compacting) return next(event);
